@@ -30,6 +30,9 @@ class CustomUserAdmin(UserAdmin):
     model = CustomUser
     list_display = (
         "email",
+        "first_name",
+        "last_name",
+        "registration_source",
         "phone_number",
         "birthdate",
         "is_staff",
@@ -37,13 +40,13 @@ class CustomUserAdmin(UserAdmin):
         "is_superuser",
     )
     list_filter = ("is_staff", "is_active", "is_superuser", "groups")
-    search_fields = ("email", "phone_number")
+    search_fields = ("email", "first_name", "last_name", "phone_number")
     ordering = ("email",)
     filter_horizontal = ("groups", "user_permissions")
 
     fieldsets = (
         (None, {"fields": ("email", "password")}),
-        ("Контактные данные", {"fields": ("phone_number", "birthdate")}),
+        ("Личные данные", {"fields": ("first_name", "last_name", "registration_source", "phone_number", "birthdate")}),
         (
             "Права доступа",
             {"fields": ("is_active", "is_staff", "is_superuser", "groups", "user_permissions")},

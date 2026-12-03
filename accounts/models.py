@@ -49,6 +49,14 @@ class CustomUserManager(BaseUserManager):
 
 class CustomUser(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField("email", unique=True, validators=[EmailValidator()])
+    first_name = models.CharField("имя", max_length=150, blank=True)
+    last_name = models.CharField("фамилия", max_length=150, blank=True)
+    registration_source = models.CharField(
+        "источник регистрации",
+        max_length=20,
+        choices=[("local", "Локальная регистрация"), ("google", "Google"), ("facebook", "Facebook")],
+        default="local",
+    )
     phone_number = models.CharField(
         "номер телефона",
         max_length=13,

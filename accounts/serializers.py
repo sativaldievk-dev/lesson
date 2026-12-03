@@ -1,4 +1,5 @@
 from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.models import update_last_login
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
@@ -9,7 +10,15 @@ User = get_user_model()
 class UserReadSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = ("id", "email", "phone_number", "birthdate")
+        fields = (
+            "id",
+            "email",
+            "first_name",
+            "last_name",
+            "registration_source",
+            "phone_number",
+            "birthdate",
+        )
         read_only_fields = fields
 
 
@@ -25,6 +34,16 @@ class LoginResponseSerializer(serializers.Serializer):
     refresh = serializers.CharField()
     access = serializers.CharField()
     user = UserReadSerializer()
+
+
+class GoogleOAuthStartResponseSerializer(serializers.Serializer):
+    authorization_url = serializers.URLField(
+        help_text="Откройте URL в том же браузере или нажмите «Войти через Google» на странице /login/."
+    )
+
+
+class OAuthErrorResponseSerializer(serializers.Serializer):
+    detail = serializers.CharField(help_text="Описание ошибки авторизации.")
 
 
 class RegisterSerializer(serializers.ModelSerializer):
@@ -100,3 +119,8 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         token = super().get_token(user)
         token["birthdate"] = user.birthdate.isoformat() if user.birthdate else None
         return token
+
+    def validate(self, attrs):
+        data = super().validate(attrs)
+        update_last_login(None, self.user)
+        return data

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Вход выполнен</title>
+  </head>
+  <body>
+    <p>Вход выполнен. Возвращаемся…</p>
+    {{ tokens|json_script:"oauth-tokens" }}
+    <script>
+      const tokens = JSON.parse(document.getElementById("oauth-tokens").textContent);
+      sessionStorage.setItem("access", tokens.access);
+      sessionStorage.setItem("refresh", tokens.refresh);
+      window.location.replace("/login/?google=success");
+    </script>
+  </body>
+</html>

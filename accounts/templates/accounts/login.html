@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Вход</title>
+    <style>
+      :root { color-scheme: light; font-family: Arial, sans-serif; color: #3b4151; }
+      body { min-height: 100vh; margin: 0; display: grid; place-items: center; background: #f6f7f9; }
+      main { box-sizing: border-box; width: min(100% - 32px, 420px); padding: 32px; background: #fff; border: 1px solid #d9dfe7; border-radius: 8px; box-shadow: 0 2px 8px #3b41511a; }
+      h1 { margin: 0 0 24px; font-size: 26px; font-weight: 600; }
+      label { display: block; margin: 16px 0 6px; font-size: 14px; font-weight: 600; }
+      input { box-sizing: border-box; width: 100%; padding: 11px 12px; border: 1px solid #b8c1cc; border-radius: 4px; font: inherit; }
+      button { width: 100%; min-height: 44px; margin-top: 18px; border: 0; border-radius: 4px; font: inherit; font-weight: 600; cursor: pointer; }
+      button:focus-visible, input:focus-visible { outline: 3px solid #4990e2; outline-offset: 2px; }
+      #local-submit { color: #fff; background: #4990e2; }
+      #google-login { color: #3b4151; background: #fff; border: 1px solid #b8c1cc; }
+      button:disabled { cursor: wait; opacity: .65; }
+      .separator { display: flex; align-items: center; gap: 12px; margin-top: 20px; color: #737b8c; font-size: 13px; }
+      .separator::before, .separator::after { height: 1px; flex: 1; background: #e1e5eb; content: ""; }
+      #message { min-height: 1.4em; margin: 16px 0 0; font-size: 14px; }
+      #message[data-error="true"] { color: #b42318; }
+      .hint { margin: 14px 0 0; color: #737b8c; font-size: 12px; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Вход</h1>
+      <form id="local-login">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="username" required>
+        <label for="password">Пароль</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button id="local-submit" type="submit">Войти по email</button>
+      </form>
+      <div class="separator" aria-hidden="true">или</div>
+      <button id="google-login" type="button">Войти через Google</button>
+      <p id="message" role="status" aria-live="polite"></p>
+      <p class="hint">Токены сохраняются только в текущей вкладке. <a href="/api/docs/">Открыть Swagger UI</a> — access JWT будет применён автоматически.</p>
+    </main>
+    <script>
+      const message = document.getElementById("message");
+      const setMessage = (text, isError = false) => {
+        message.textContent = text;
+        message.dataset.error = String(isError);
+      };
+
+      const fetchCurrentUser = async () => {
+        const accessToken = sessionStorage.getItem("access");
+        if (!accessToken) throw new Error("В этой вкладке нет access JWT. Войдите ещё раз.");
+        const response = await fetch("/api/me/", {
+          headers: {
+            "Accept": "application/json",
+            "Authorization": `Bearer ${accessToken}`
+          }
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.detail || "Не удалось получить /api/me/.");
+        return result;
+      };
+
+      document.getElementById("local-login").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const formElement = event.currentTarget;
+        const form = new FormData(formElement);
+        const button = document.getElementById("local-submit");
+        button.disabled = true;
+        setMessage("Проверяем учетные данные…");
+        try {
+          const response = await fetch("/api/login/", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify({ email: form.get("email"), password: form.get("password") })
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.detail || "Не удалось войти.");
+          sessionStorage.setItem("access", result.access);
+          sessionStorage.setItem("refresh", result.refresh);
+          const user = await fetchCurrentUser();
+          setMessage(`Вход выполнен: ${user.email}. /api/me/ получил access JWT.`);
+          formElement.reset();
+        } catch (error) {
+          setMessage(error.message || "Не удалось связаться с сервером.", true);
+        } finally {
+          button.disabled = false;
+        }
+      });
+
+      document.getElementById("google-login").addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        setMessage("Подключаем Google…");
+        try {
+          const response = await fetch("/api/google/login/", { headers: { "Accept": "application/json" } });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.detail || "Не удалось начать вход через Google.");
+          window.location.assign(result.authorization_url);
+        } catch (error) {
+          button.disabled = false;
+          setMessage(error.message || "Не удалось связаться с сервером.", true);
+        }
+      });
+
+      if (new URLSearchParams(window.location.search).has("google")) {
+        fetchCurrentUser()
+          .then((user) => setMessage(`Вход выполнен: ${user.email}. /api/me/ получил access JWT.`))
+          .catch((error) => setMessage(error.message || "Не удалось проверить access JWT.", true));
+      }
+    </script>
+  </body>
+</html>

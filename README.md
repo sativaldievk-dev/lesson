@@ -9,7 +9,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 cp .env.example .env
-python -c "from secrets import token_urlsafe; from pathlib import Path; p=Path('.env'); p.write_text(p.read_text().replace('replace-this-with-a-long-random-secret', token_urlsafe(48)))"
+python -c 'from pathlib import Path; from secrets import token_urlsafe; p=Path(".env"); lines=p.read_text().splitlines(); p.write_text("\n".join("SECRET_KEY="+token_urlsafe(48) if line.startswith("SECRET_KEY=") else line for line in lines)+"\n")'
 python manage.py migrate
 python manage.py createsuperuser
 python manage.py runserver
@@ -19,9 +19,13 @@ python manage.py runserver
 
 ## API
 
+- `GET /login/` — страница локального входа с кнопкой «Войти через Google».
 - `POST /api/register/` — регистрация; `phone_number` и `birthdate` можно пропустить.
   Дата рождения задается как `YYYY-MM-DD`.
+- Для обычной регистрации `registration_source` имеет значение `local`; имя и фамилию можно посмотреть в данных пользователя.
 - `POST /api/login/` — вход по email и паролю; возвращает access и refresh JWT.
+- `GET /api/google/login/` — получить URL для начала входа через Google.
+- `GET /api/google/callback/` — OAuth callback; после проверки Google возвращает access и refresh JWT.
 - `POST /api/token/` — получение стандартной пары Simple JWT.
 - `POST /api/token/refresh/` — получение нового access JWT.
 - `GET /api/me/` — данные вошедшего пользователя (нужен `Authorization: Bearer <access>`).
@@ -32,6 +36,33 @@ python manage.py runserver
 - `/admin/` — Django Admin.
 
 Номер телефона задается только в формате E.164 `+996` и ровно 9 цифр после кода страны, например `+996555123456`. Для обычного пользователя поле необязательно; для суперпользователя оно обязательно.
+
+## Настройка Google OAuth 2.0
+
+OAuth реализован HTTP-запросами стандартной библиотеки Python. Библиотеки OAuth в проекте не используются. До настройки Google вход локально остается доступен.
+
+1. Откройте [Google Cloud Console](https://console.cloud.google.com/), выберите проект или создайте новый.
+2. В разделе **Google Auth Platform** заполните сведения о приложении и настройте аудиторию. Для режима тестирования добавьте тестовых пользователей; укажите базовые OpenID Connect scopes `openid`, `email` и `profile`.
+3. Откройте страницу **Clients** в Google Auth Platform, создайте OAuth client ID типа **Web application**.
+4. В **Authorized redirect URIs** добавьте этот точный адрес для текущего локального запуска:
+
+   ```text
+   http://localhost:8000/api/google/callback/
+   ```
+
+   Он должен совпадать с `GOOGLE_OAUTH_REDIRECT_URI` в `.env`, включая протокол, порт, путь и завершающий `/`. Если меняете локальный host или порт, замените URI одновременно в Google Cloud Console и `.env`. Для рабочего сайта используйте HTTPS URL вашего сайта.
+5. Скопируйте **Client ID** и **Client Secret** из созданного OAuth client в локальный `.env` (он исключен из Git). Откройте `.env.example`, скопируйте три строки `GOOGLE_OAUTH_*` в `.env` и вставьте значения Client ID и Client Secret:
+
+   ```dotenv
+   GOOGLE_OAUTH_CLIENT_ID=значение Client ID
+   GOOGLE_OAUTH_CLIENT_SECRET=значение Client Secret
+   GOOGLE_OAUTH_REDIRECT_URI=http://localhost:8000/api/google/callback/
+   ```
+
+   Не вставляйте секреты в `.env.example`, код, Git или публичные логи. В Google Cloud Console и `.env` адрес callback должен совпадать полностью.
+6. Запустите сервер и откройте `http://localhost:8000/login/`, затем нажмите **Войти через Google**. Страница откроет Google, после согласия браузер вернется на callback, который выдаст JWT.
+
+Поток использует одноразовые `state` и PKCE verifier (OAuth-сессия действует 10 минут), проверяет RS256 подпись ID token по публичным ключам Google, затем проверяет `nonce`, аудиторию, издателя и время действия токена. `sub` и подтвержденный email сверяются с UserInfo. Локальная учетная запись с тем же email автоматически не связывается с Google. Подробнее: [настройка OAuth для web server](https://developers.google.com/identity/protocols/oauth2/web-server) и [OpenID Connect](https://developers.google.com/identity/openid-connect/reference).
 
 Проверки проекта:
 

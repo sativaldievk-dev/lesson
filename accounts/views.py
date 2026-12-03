@@ -1,18 +1,205 @@
-from drf_spectacular.utils import OpenApiExample, OpenApiResponse, extend_schema
+from urllib.parse import urlsplit
+
+from django.conf import settings
+from django.contrib.auth.models import update_last_login
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError
+from django.http import HttpResponseRedirect
+from django.shortcuts import render
+from django.views.generic import TemplateView
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiResponse, extend_schema
+from drf_spectacular.views import SpectacularSwaggerView
 from rest_framework import generics, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from .google_oauth import (
+    GOOGLE_OAUTH_ERROR,
+    GoogleAccountConflict,
+    GoogleOAuthSessionError,
+    build_google_authorization_url,
+    complete_google_oauth_login,
+    is_google_oauth_configured,
+)
 from .serializers import (
     CustomTokenObtainPairSerializer,
+    GoogleOAuthStartResponseSerializer,
     LoginResponseSerializer,
     LoginSerializer,
+    OAuthErrorResponseSerializer,
     RegisterSerializer,
     UserReadSerializer,
     ValidationErrorSerializer,
 )
+
+
+class SessionStorageSwaggerView(SpectacularSwaggerView):
+    """Initialize Swagger bearer auth from the current tab's access token."""
+
+    template_name_js = "accounts/swagger_ui.js"
+
+
+def _google_oauth_origin():
+    """Return the configured OAuth callback origin when it is a valid HTTP URL."""
+    try:
+        parsed = urlsplit(settings.GOOGLE_OAUTH_REDIRECT_URI)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return parsed, (parsed.scheme.casefold(), parsed.hostname.casefold(), port)
+
+
+def _request_has_google_oauth_origin(request):
+    configured = _google_oauth_origin()
+    if configured is None:
+        return False
+    try:
+        current = urlsplit(request.build_absolute_uri("/"))
+        current_port = current.port or (443 if current.scheme == "https" else 80)
+    except ValueError:
+        return False
+    _, expected_origin = configured
+    current_origin = (current.scheme.casefold(), (current.hostname or "").casefold(), current_port)
+    return current_origin == expected_origin
+
+
+class LoginPageView(TemplateView):
+    template_name = "accounts/login.html"
+
+    def dispatch(self, request, *args, **kwargs):
+        configured = _google_oauth_origin()
+        if configured is not None and not _request_has_google_oauth_origin(request):
+            parsed, _ = configured
+            canonical_origin = f"{parsed.scheme}://{parsed.netloc}"
+            return HttpResponseRedirect(f"{canonical_origin}{request.get_full_path()}")
+        return super().dispatch(request, *args, **kwargs)
+
+
+class GoogleOAuthStartView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    @extend_schema(
+        summary="Начать вход через Google",
+        description=(
+            "Создает OAuth-сессию в cookie браузера и возвращает URL авторизации Google с `state`, `nonce` и PKCE. "
+            "Начинайте вход с того же протокола, хоста и порта, которые указаны в Redirect URI. "
+            "Для браузерного входа откройте `/login/`; страница перенаправит на канонический адрес."
+        ),
+        responses={
+            200: GoogleOAuthStartResponseSerializer,
+            400: OpenApiResponse(response=OAuthErrorResponseSerializer, description="Запрос пришел с другого origin."),
+            503: OpenApiResponse(response=OAuthErrorResponseSerializer, description="OAuth не настроен."),
+        },
+        tags=["Аутентификация"],
+    )
+    def get(self, request):
+        if not is_google_oauth_configured():
+            return Response({"detail": "Google OAuth не настроен."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        configured = _google_oauth_origin()
+        if configured is None:
+            return Response(
+                {"detail": "Google Redirect URI должен быть абсолютным HTTP(S) URL."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if not _request_has_google_oauth_origin(request):
+            parsed, _ = configured
+            canonical_login_url = f"{parsed.scheme}://{parsed.netloc}/login/"
+            return Response(
+                {"detail": f"Откройте страницу входа по адресу {canonical_login_url}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        authorization_url = build_google_authorization_url(request.session)
+        return Response({"authorization_url": authorization_url})
+
+
+class GoogleOAuthCallbackView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    @extend_schema(
+        summary="Завершить вход через Google",
+        description=(
+            "Callback, который Google вызывает после согласия пользователя. Не запускайте его вручную из Swagger: "
+            "для браузерного теста откройте `/login/` и нажмите «Войти через Google». После callback JSON-клиент "
+            "получает JWT, а браузерная страница сохраняет токены в sessionStorage текущей вкладки."
+        ),
+        parameters=[
+            OpenApiParameter(
+                name="code",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Одноразовый authorization code, который Google присылает при успешном согласии.",
+            ),
+            OpenApiParameter(
+                name="state",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=True,
+                description="Значение state из текущей OAuth-сессии; проверяется по session cookie.",
+            ),
+            OpenApiParameter(
+                name="error",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Код отказа Google, если пользователь отменил вход.",
+            ),
+            OpenApiParameter(
+                name="error_description",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Текст отказа Google; callback не возвращает его дословно клиенту.",
+            ),
+        ],
+        responses={
+            200: OpenApiResponse(
+                response=LoginResponseSerializer,
+                description="Пара JWT и данные пользователя. При browser Accept: text/html отображается страница завершения входа.",
+            ),
+            400: OpenApiResponse(response=OAuthErrorResponseSerializer, description="Ошибка или истекшая OAuth-сессия."),
+            409: OpenApiResponse(
+                response=OAuthErrorResponseSerializer,
+                description="Email уже используется локальной учетной записью или произошел конфликт создания.",
+            ),
+        },
+        tags=["Аутентификация"],
+    )
+    def get(self, request):
+        try:
+            user = complete_google_oauth_login(request.session, request.query_params)
+        except GoogleOAuthSessionError:
+            return Response({"detail": "Недействительная или истекшая OAuth-сессия."}, status=status.HTTP_400_BAD_REQUEST)
+        except GoogleAccountConflict:
+            return Response(
+                {"detail": "Этот email уже используется локальной учетной записью. Войдите обычным способом."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except IntegrityError:
+            return Response({"detail": "Не удалось создать учетную запись Google."}, status=status.HTTP_409_CONFLICT)
+        except (OSError, ValueError, KeyError, TypeError, ValidationError):
+            return Response({"detail": GOOGLE_OAUTH_ERROR}, status=status.HTTP_400_BAD_REQUEST)
+
+        request.session.cycle_key()
+        update_last_login(None, user)
+        refresh = CustomTokenObtainPairSerializer.get_token(user)
+        response_data = {
+            "refresh": str(refresh),
+            "access": str(refresh.access_token),
+            "user": UserReadSerializer(user).data,
+        }
+        if "text/html" in request.headers.get("Accept", "").lower():
+            return render(request._request, "accounts/oauth_complete.html", {"tokens": response_data})
+        return Response(response_data, status=status.HTTP_200_OK)
 
 
 class RegisterView(generics.GenericAPIView):
@@ -61,6 +248,9 @@ class RegisterView(generics.GenericAPIView):
                 value={
                     "id": 1,
                     "email": "aliya@example.com",
+                    "first_name": "Алия",
+                    "last_name": "Садыкова",
+                    "registration_source": "local",
                     "phone_number": "",
                     "birthdate": "1997-01-15",
                 },
@@ -122,6 +312,9 @@ class LoginView(APIView):
                     "user": {
                         "id": 1,
                         "email": "aliya@example.com",
+                        "first_name": "Алия",
+                        "last_name": "Садыкова",
+                        "registration_source": "local",
                         "phone_number": "",
                         "birthdate": None,
                     },
@@ -142,6 +335,7 @@ class LoginView(APIView):
         serializer = LoginSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         user = serializer.validated_data["user"]
+        update_last_login(None, user)
         refresh = CustomTokenObtainPairSerializer.get_token(user)
         return Response(
             {
