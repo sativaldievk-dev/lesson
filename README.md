@@ -11,6 +11,32 @@ python -m pip install -r requirements.txt
 cp .env.example .env
 python -c 'from pathlib import Path; from secrets import token_urlsafe; p=Path(".env"); lines=p.read_text().splitlines(); p.write_text("\n".join("SECRET_KEY="+token_urlsafe(48) if line.startswith("SECRET_KEY=") else line for line in lines)+"\n")'
 python manage.py migrate
+```
+
+Для локального запуска сначала запустите Redis. На macOS можно установить и включить его через Homebrew:
+
+```bash
+brew install redis
+brew services start redis
+```
+
+Либо используйте Docker:
+
+```bash
+docker run --name lesson-redis -p 6379:6379 -d redis:7-alpine
+```
+
+По умолчанию приложение подключается к `redis://127.0.0.1:6379/0` (`REDIS_URL`). При локальной регистрации код
+показывается в консоли Django через console email backend. Для отправки настоящих писем задайте `EMAIL_BACKEND`,
+`EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USE_TLS`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` и `DEFAULT_FROM_EMAIL` в `.env`.
+
+Локальная регистрация создает неактивную учетную запись и отправляет одноразовый код на email. Подтвердите адрес
+запросом `POST /api/register/confirm/` с `email` и `code`; код хранится только в Redis и истекает через 5 минут.
+После подтверждения доступны обычный вход и получение JWT.
+
+Затем создайте администратора и запустите приложение:
+
+```bash
 python manage.py createsuperuser
 python manage.py runserver
 ```
@@ -22,6 +48,7 @@ python manage.py runserver
 - `GET /login/` — страница локального входа с кнопкой «Войти через Google».
 - `POST /api/register/` — регистрация; `phone_number` и `birthdate` можно пропустить.
   Дата рождения задается как `YYYY-MM-DD`.
+- `POST /api/register/confirm/` — подтверждение email-кодом из письма (`email`, `code`).
 - Для обычной регистрации `registration_source` имеет значение `local`; имя и фамилию можно посмотреть в данных пользователя.
 - `POST /api/login/` — вход по email и паролю; возвращает access и refresh JWT.
 - `GET /api/google/login/` — получить URL для начала входа через Google.

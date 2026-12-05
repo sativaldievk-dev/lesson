@@ -25,6 +25,7 @@ class UserReadSerializer(serializers.ModelSerializer):
 class ValidationErrorSerializer(serializers.Serializer):
     detail = serializers.CharField(required=False)
     email = serializers.ListField(child=serializers.CharField(), required=False)
+    code = serializers.ListField(child=serializers.CharField(), required=False)
     phone_number = serializers.ListField(child=serializers.CharField(), required=False)
     password = serializers.ListField(child=serializers.CharField(), required=False)
     password_confirm = serializers.ListField(child=serializers.CharField(), required=False)
@@ -91,7 +92,15 @@ class RegisterSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data.pop("password_confirm")
         password = validated_data.pop("password")
-        return User.objects.create_user(password=password, **validated_data)
+        return User.objects.create_user(password=password, is_active=False, **validated_data)
+
+
+class ConfirmRegistrationSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    code = serializers.RegexField(regex=r"^\d{6}$")
+
+    def validate_email(self, value):
+        return value.strip().casefold()
 
 
 class LoginSerializer(serializers.Serializer):

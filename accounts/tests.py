@@ -1,13 +1,17 @@
 import os
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
+from unittest import skipUnless
 from unittest.mock import patch
 
+from django.core import mail
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.core.management import call_command
-from django.db import IntegrityError
+from django.db import IntegrityError, connection
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 import yaml
@@ -15,26 +19,159 @@ from rest_framework_simplejwt.tokens import AccessToken
 from urllib.parse import parse_qs, urlparse
 
 from .admin import AdminUserCreationForm
+from .confirmation import consume_confirmation_code, get_redis_client
 from .serializers import RegisterSerializer
 
 User = get_user_model()
 
 
+class FakeRedis:
+    def __init__(self):
+        self.values = {}
+        self.expirations = {}
+
+    def set(self, key, value, ex):
+        self.values[key] = value
+        self.expirations[key] = ex
+        return True
+
+    def eval(self, script, number_of_keys, key, candidate):
+        if self.values.get(key) == candidate:
+            del self.values[key]
+            self.expirations.pop(key, None)
+            return 1
+        return 0
+
+    def delete(self, key):
+        existed = key in self.values
+        self.values.pop(key, None)
+        self.expirations.pop(key, None)
+        return int(existed)
+
+
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
 class RegistrationAndLoginTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.password = "M0untain-River-2026!"
+        self.redis = FakeRedis()
+        self.redis_patcher = patch("accounts.confirmation.get_redis_client", return_value=self.redis)
+        self.redis_patcher.start()
+        self.addCleanup(self.redis_patcher.stop)
+        mail.get_connection()
+        mail.outbox.clear()
 
-    def test_registration_without_phone_and_email_login(self):
+    def _last_confirmation_code(self):
+        match = re.search(r"Ваш код подтверждения: (\d{6})", mail.outbox[-1].body)
+        self.assertIsNotNone(match, mail.outbox[-1].body)
+        return match.group(1)
+
+    def _confirm_latest_registration(self, email):
         response = self.client.post(
+            "/api/register/confirm/",
+            {"email": email, "code": self._last_confirmation_code()},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        return response
+
+    def _register(self, email="aliya@example.com"):
+        return self.client.post(
             "/api/register/",
             {
-                "email": "aliya@example.com",
+                "email": email,
                 "password": self.password,
                 "password_confirm": self.password,
             },
             format="json",
         )
+
+    def test_registration_stores_code_with_300_second_ttl_and_emails_it(self):
+        response = self._register()
+
+        self.assertEqual(response.status_code, 201, response.data)
+        user = User.objects.get(email="aliya@example.com")
+        self.assertFalse(user.is_active)
+        key = f"accounts:registration-confirmation:{user.pk}"
+        self.assertEqual(self.redis.expirations[key], 300)
+        self.assertEqual(self.redis.values[key], self._last_confirmation_code())
+        self.assertNotIn("code", response.data)
+
+    def test_confirmation_activates_user_and_deletes_code(self):
+        self._register()
+        user = User.objects.get(email="aliya@example.com")
+        key = f"accounts:registration-confirmation:{user.pk}"
+
+        response = self._confirm_latest_registration(user.email)
+
+        self.assertEqual(response.data["email"], user.email)
+        user.refresh_from_db()
+        self.assertTrue(user.is_active)
+        self.assertNotIn(key, self.redis.values)
+
+    def test_confirmation_code_cannot_be_reused(self):
+        self._register()
+        user = User.objects.get(email="aliya@example.com")
+        code = self._last_confirmation_code()
+        self._confirm_latest_registration(user.email)
+
+        response = self.client.post(
+            "/api/register/confirm/", {"email": user.email, "code": code}, format="json"
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["detail"], "Неверный или истекший код подтверждения.")
+
+    def test_wrong_code_is_rejected_without_consuming_valid_code(self):
+        self._register()
+        user = User.objects.get(email="aliya@example.com")
+        valid_code = self._last_confirmation_code()
+        wrong_code = "000000" if valid_code != "000000" else "000001"
+        key = f"accounts:registration-confirmation:{user.pk}"
+
+        response = self.client.post(
+            "/api/register/confirm/", {"email": user.email, "code": wrong_code}, format="json"
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["detail"], "Неверный или истекший код подтверждения.")
+        self.assertIn(key, self.redis.values)
+        user.refresh_from_db()
+        self.assertFalse(user.is_active)
+
+    def test_expired_code_is_rejected(self):
+        self._register()
+        user = User.objects.get(email="aliya@example.com")
+        code = self._last_confirmation_code()
+        self.redis.delete(f"accounts:registration-confirmation:{user.pk}")
+
+        response = self.client.post(
+            "/api/register/confirm/", {"email": user.email, "code": code}, format="json"
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["detail"], "Неверный или истекший код подтверждения.")
+        user.refresh_from_db()
+        self.assertFalse(user.is_active)
+
+    def test_code_belongs_to_the_requested_user(self):
+        with patch("accounts.confirmation.secrets.randbelow", side_effect=[111111, 222222]):
+            self._register("first@example.com")
+            first_code = self._last_confirmation_code()
+            self._register("second@example.com")
+        second_user = User.objects.get(email="second@example.com")
+
+        response = self.client.post(
+            "/api/register/confirm/",
+            {"email": second_user.email, "code": first_code},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(f"accounts:registration-confirmation:{second_user.pk}", self.redis.values)
+
+    def test_registration_without_phone_and_email_login(self):
+        response = self._register()
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["email"], "aliya@example.com")
         self.assertEqual(response.data["phone_number"], "")
@@ -43,6 +180,21 @@ class RegistrationAndLoginTests(TestCase):
         self.assertTrue(user.check_password(self.password))
         self.assertFalse(user.is_staff)
         self.assertEqual(user.registration_source, "local")
+        self.assertFalse(user.is_active)
+
+        unconfirmed_login = self.client.post(
+            "/api/login/",
+            {"email": "ALIYA@example.com", "password": self.password},
+            format="json",
+        )
+        self.assertEqual(unconfirmed_login.status_code, 400)
+        unconfirmed_token = self.client.post(
+            "/api/token/",
+            {"email": "ALIYA@example.com", "password": self.password},
+            format="json",
+        )
+        self.assertNotEqual(unconfirmed_token.status_code, 200)
+        self._confirm_latest_registration(user.email)
 
         response = self.client.post(
             "/api/login/",
@@ -69,6 +221,7 @@ class RegistrationAndLoginTests(TestCase):
         )
         self.assertEqual(registered.status_code, 201, registered.data)
         self.assertEqual(registered.data["birthdate"], birthdate)
+        self._confirm_latest_registration("born@example.com")
 
         login = self.client.post(
             "/api/login/",
@@ -142,6 +295,146 @@ class RegistrationAndLoginTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn("phone_number", response.data)
+
+
+@skipUnless(os.getenv("RUN_REDIS_INTEGRATION_TESTS") == "1", "requires a live Redis server")
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class LiveRedisRegistrationIntegrationTests(TestCase):
+    """End-to-end confirmation checks against the Redis server configured by REDIS_URL."""
+
+    password = "M0untain-River-2026!"
+
+    def setUp(self):
+        self.client = APIClient()
+        self.redis = get_redis_client()
+        self.assertTrue(self.redis.ping())
+        self.redis_keys = []
+        mail.get_connection()
+        mail.outbox.clear()
+
+    def tearDown(self):
+        if self.redis_keys:
+            self.redis.delete(*self.redis_keys)
+        self.redis.close()
+        super().tearDown()
+
+    def register(self, email):
+        response = self.client.post(
+            "/api/register/",
+            {
+                "email": email,
+                "password": self.password,
+                "password_confirm": self.password,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        user = User.objects.get(email=email)
+        key = f"accounts:registration-confirmation:{user.pk}"
+        self.redis_keys.append(key)
+        code_match = re.search(r"Ваш код подтверждения: (\d{6})", mail.outbox[-1].body)
+        self.assertIsNotNone(code_match, mail.outbox[-1].body)
+        self.assertEqual(mail.outbox[-1].to, [email])
+        return user, code_match.group(1), key
+
+    def test_registration_confirmation_and_security_against_live_redis(self):
+        first_email = f"redis-live-{time.time_ns()}@example.com"
+        second_email = f"redis-live-secondary-{time.time_ns()}@example.com"
+        first_user, first_code, first_key = self.register(first_email)
+        second_user, second_code, second_key = self.register(second_email)
+
+        self.assertEqual(self.redis.get(first_key), first_code)
+        self.assertIn(self.redis.ttl(first_key), (299, 300))
+        self.assertFalse(first_user.is_active)
+        self.assertNotIn("accounts_confirmationcode", connection.introspection.table_names())
+
+        wrong_owner = self.client.post(
+            "/api/register/confirm/",
+            {"email": second_email, "code": first_code},
+            format="json",
+        )
+        self.assertEqual(wrong_owner.status_code, 400)
+        self.assertEqual(self.redis.get(second_key), second_code)
+
+        wrong_code = "000000" if first_code != "000000" else "000001"
+        wrong_response = self.client.post(
+            "/api/register/confirm/",
+            {"email": first_email, "code": wrong_code},
+            format="json",
+        )
+        self.assertEqual(wrong_response.status_code, 400)
+        self.assertEqual(self.redis.get(first_key), first_code)
+
+        before_confirmation = self.client.post(
+            "/api/login/",
+            {"email": first_email, "password": self.password},
+            format="json",
+        )
+        self.assertEqual(before_confirmation.status_code, 400)
+        token_before_confirmation = self.client.post(
+            "/api/token/",
+            {"email": first_email, "password": self.password},
+            format="json",
+        )
+        self.assertNotEqual(token_before_confirmation.status_code, 200)
+
+        confirmed = self.client.post(
+            "/api/register/confirm/",
+            {"email": first_email, "code": first_code},
+            format="json",
+        )
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        first_user.refresh_from_db()
+        self.assertTrue(first_user.is_active)
+        self.assertFalse(self.redis.exists(first_key))
+
+        repeated = self.client.post(
+            "/api/register/confirm/",
+            {"email": first_email, "code": first_code},
+            format="json",
+        )
+        self.assertEqual(repeated.status_code, 400)
+
+        after_confirmation = self.client.post(
+            "/api/login/",
+            {"email": first_email, "password": self.password},
+            format="json",
+        )
+        self.assertEqual(after_confirmation.status_code, 200, after_confirmation.data)
+        self.assertIn("access", after_confirmation.data)
+        self.assertIn("refresh", after_confirmation.data)
+        token_after_confirmation = self.client.post(
+            "/api/token/",
+            {"email": first_email, "password": self.password},
+            format="json",
+        )
+        self.assertEqual(token_after_confirmation.status_code, 200, token_after_confirmation.data)
+
+        self.redis.pexpire(second_key, 100)
+        time.sleep(0.2)
+        expired = self.client.post(
+            "/api/register/confirm/",
+            {"email": second_email, "code": second_code},
+            format="json",
+        )
+        self.assertEqual(expired.status_code, 400)
+        second_user.refresh_from_db()
+        self.assertFalse(second_user.is_active)
+        self.assertFalse(self.redis.exists(second_key))
+
+        atomic_user, atomic_code, atomic_key = self.register(
+            f"redis-atomic-{time.time_ns()}@example.com"
+        )
+        self.assertEqual(self.redis.get(atomic_key), atomic_code)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            consumed = list(
+                pool.map(
+                    lambda _: consume_confirmation_code(atomic_user, atomic_code),
+                    range(2),
+                )
+            )
+        self.assertEqual(sum(consumed), 1)
+        self.assertFalse(self.redis.exists(atomic_key))
 
 
 class PhoneAndSuperuserTests(TestCase):

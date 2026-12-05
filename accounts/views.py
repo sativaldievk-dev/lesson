@@ -1,9 +1,12 @@
+from smtplib import SMTPException
 from urllib.parse import urlsplit
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.contrib.auth.models import update_last_login
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError
+from django.core.mail import send_mail
+from django.db import IntegrityError, transaction
 from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.views.generic import TemplateView
@@ -15,6 +18,9 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from redis.exceptions import RedisError
+
+from .confirmation import consume_confirmation_code, create_confirmation_code, discard_confirmation_code
 
 from .google_oauth import (
     GOOGLE_OAUTH_ERROR,
@@ -25,6 +31,7 @@ from .google_oauth import (
     is_google_oauth_configured,
 )
 from .serializers import (
+    ConfirmRegistrationSerializer,
     CustomTokenObtainPairSerializer,
     GoogleOAuthStartResponseSerializer,
     LoginResponseSerializer,
@@ -212,7 +219,8 @@ class RegisterView(generics.GenericAPIView):
         description=(
             "Обычный пользователь может не передавать `phone_number`. Если номер указан, "
             "он должен иметь формат +996 и ровно 9 цифр после кода страны. "
-            "Поле `birthdate` принимается в формате YYYY-MM-DD и нужно для создания продуктов."
+            "Поле `birthdate` принимается в формате YYYY-MM-DD и нужно для создания продуктов. "
+            "После регистрации на email отправляется код; для входа подтвердите адрес через `/api/register/confirm/`."
         ),
         request=RegisterSerializer,
         responses={
@@ -221,6 +229,7 @@ class RegisterView(generics.GenericAPIView):
                 response=ValidationErrorSerializer,
                 description="Ошибки email, пароля или номера телефона.",
             ),
+            503: OpenApiResponse(response=OAuthErrorResponseSerializer, description="Redis или email временно недоступен."),
         },
         examples=[
             OpenApiExample(
@@ -279,8 +288,73 @@ class RegisterView(generics.GenericAPIView):
     def post(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
+        user = None
+        try:
+            with transaction.atomic():
+                user = serializer.save()
+                code = create_confirmation_code(user)
+                send_mail(
+                    subject="Подтверждение регистрации",
+                    message=(
+                        f"Ваш код подтверждения: {code}\n"
+                        "Код действует 5 минут. Если вы не регистрировались, проигнорируйте это письмо."
+                    ),
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=[user.email],
+                )
+        except (RedisError, OSError, SMTPException):
+            if user is not None:
+                try:
+                    discard_confirmation_code(user)
+                except RedisError:
+                    pass
+            return Response(
+                {"detail": "Не удалось отправить код подтверждения. Попробуйте позже."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         return Response(UserReadSerializer(user).data, status=status.HTTP_201_CREATED)
+
+
+class ConfirmRegistrationView(generics.GenericAPIView):
+    serializer_class = ConfirmRegistrationSerializer
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    @extend_schema(
+        summary="Подтвердить регистрацию",
+        description="Проверяет одноразовый код из email и активирует пользователя. Код действует 5 минут.",
+        request=ConfirmRegistrationSerializer,
+        responses={
+            200: UserReadSerializer,
+            400: OpenApiResponse(response=OAuthErrorResponseSerializer, description="Неверный или истекший код."),
+            503: OpenApiResponse(response=OAuthErrorResponseSerializer, description="Redis временно недоступен."),
+        },
+        tags=["Аутентификация"],
+    )
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        email = serializer.validated_data["email"]
+        code = serializer.validated_data["code"]
+        user = get_user_model().objects.filter(email=email, is_active=False).first()
+
+        try:
+            is_valid = user is not None and consume_confirmation_code(user, code)
+        except RedisError:
+            return Response(
+                {"detail": "Сервис подтверждения временно недоступен."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        if not is_valid:
+            return Response(
+                {"detail": "Неверный или истекший код подтверждения."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        get_user_model().objects.filter(pk=user.pk, is_active=False).update(is_active=True)
+        user.refresh_from_db(fields=["is_active"])
+        return Response(UserReadSerializer(user).data, status=status.HTTP_200_OK)
 
 
 class LoginView(APIView):
