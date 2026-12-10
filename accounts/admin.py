@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
 from django.contrib.auth.forms import UserChangeForm, UserCreationForm
 
-from .models import CustomUser
+from .models import CustomUser, Notification
 
 
 class AdminUserCreationForm(UserCreationForm):
@@ -70,3 +70,11 @@ class CustomUserAdmin(UserAdmin):
             },
         ),
     )
+
+
+@admin.register(Notification)
+class NotificationAdmin(admin.ModelAdmin):
+    list_display = ("id", "user", "message", "created_at", "is_read")
+    list_filter = ("is_read", "created_at")
+    search_fields = ("user__email", "message")
+    readonly_fields = ("created_at",)

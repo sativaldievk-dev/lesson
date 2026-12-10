@@ -6,6 +6,7 @@ from .views import (
     GoogleOAuthStartView,
     LoginView,
     MeView,
+    NotificationCreateView,
     RegisterView,
 )
 
@@ -16,4 +17,5 @@ urlpatterns = [
     path("google/login/", GoogleOAuthStartView.as_view(), name="google_oauth_start"),
     path("google/callback/", GoogleOAuthCallbackView.as_view(), name="google_oauth_callback"),
     path("me/", MeView.as_view(), name="me"),
+    path("notifications/", NotificationCreateView.as_view(), name="notification-create"),
 ]

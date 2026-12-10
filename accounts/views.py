@@ -19,6 +19,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from redis.exceptions import RedisError
+from kombu.exceptions import OperationalError
 
 from .confirmation import consume_confirmation_code, create_confirmation_code, discard_confirmation_code
 
@@ -36,11 +37,13 @@ from .serializers import (
     GoogleOAuthStartResponseSerializer,
     LoginResponseSerializer,
     LoginSerializer,
+    NotificationCreateSerializer,
     OAuthErrorResponseSerializer,
     RegisterSerializer,
     UserReadSerializer,
     ValidationErrorSerializer,
 )
+from .tasks import create_user_notification
 
 
 class SessionStorageSwaggerView(SpectacularSwaggerView):
@@ -355,6 +358,33 @@ class ConfirmRegistrationView(generics.GenericAPIView):
         get_user_model().objects.filter(pk=user.pk, is_active=False).update(is_active=True)
         user.refresh_from_db(fields=["is_active"])
         return Response(UserReadSerializer(user).data, status=status.HTTP_200_OK)
+
+
+class NotificationCreateView(APIView):
+    """Queue a notification for the authenticated user."""
+
+    @extend_schema(
+        summary="Создать уведомление",
+        description="Ставит сохранение уведомления текущего пользователя в очередь Celery.",
+        request=NotificationCreateSerializer,
+        responses={
+            202: OpenApiResponse(description="Задача сохранения уведомления поставлена в очередь."),
+            400: OpenApiResponse(description="Некорректное сообщение."),
+            503: OpenApiResponse(description="Redis или Celery broker временно недоступен."),
+        },
+        tags=["Уведомления"],
+    )
+    def post(self, request):
+        serializer = NotificationCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            task = create_user_notification.delay(request.user.pk, serializer.validated_data["message"])
+        except OperationalError:
+            return Response(
+                {"detail": "Очередь уведомлений временно недоступна."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response({"task_id": task.id}, status=status.HTTP_202_ACCEPTED)
 
 
 class LoginView(APIView):

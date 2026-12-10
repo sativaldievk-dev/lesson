@@ -103,6 +103,10 @@ class ConfirmRegistrationSerializer(serializers.Serializer):
         return value.strip().casefold()
 
 
+class NotificationCreateSerializer(serializers.Serializer):
+    message = serializers.CharField(max_length=1000)
+
+
 class LoginSerializer(serializers.Serializer):
     email = serializers.EmailField(help_text="Email, использованный при регистрации.")
     password = serializers.CharField(style={"input_type": "password"})

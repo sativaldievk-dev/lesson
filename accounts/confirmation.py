@@ -48,3 +48,18 @@ def consume_confirmation_code(user, code):
 
 def discard_confirmation_code(user):
     get_redis_client().delete(_key_for_user(user.pk))
+
+
+def cleanup_expired_confirmation_codes():
+    """Remove confirmation keys whose Redis expiry has reached zero.
+
+    Redis TTL normally removes expired keys itself. This scheduled sweep is a
+    defensive cleanup for keys Redis still reports at the exact expiry
+    boundary; keys with a positive TTL or no TTL are left untouched.
+    """
+    client = get_redis_client()
+    deleted = 0
+    for key in client.scan_iter(match=f"{_KEY_PREFIX}*", count=100):
+        if client.pttl(key) == 0:
+            deleted += client.delete(key)
+    return deleted

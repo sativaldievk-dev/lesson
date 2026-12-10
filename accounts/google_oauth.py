@@ -294,3 +294,4 @@ def complete_google_oauth_login(session, query_params):
     ):
         raise ValueError("Google userinfo does not match the ID token")
     return _complete_google_oauth_login(profile)
+

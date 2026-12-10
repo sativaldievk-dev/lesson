@@ -28,7 +28,21 @@ docker run --name lesson-redis -p 6379:6379 -d redis:7-alpine
 
 По умолчанию приложение подключается к `redis://127.0.0.1:6379/0` (`REDIS_URL`). При локальной регистрации код
 показывается в консоли Django через console email backend. Для отправки настоящих писем задайте `EMAIL_BACKEND`,
-`EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USE_TLS`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` и `DEFAULT_FROM_EMAIL` в `.env`.
+`EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USE_TLS` или `EMAIL_USE_SSL`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` и
+`DEFAULT_FROM_EMAIL` в `.env`. Пароль SMTP храните только в `.env`; этот файл уже исключен из Git.
+
+Celery использует `REDIS_URL` как брокер и хранилище результатов (ключи Celery имеют отдельные префиксы).
+В обычном локальном запуске откройте отдельные терминалы для worker и beat:
+
+```bash
+celery -A config worker --loglevel=INFO
+celery -A config beat --loglevel=INFO
+```
+
+`POST /api/notifications/` с JWT ставит сохранение уведомления текущего пользователя в очередь; тело запроса:
+`{"message": "Ваш заказ обработан."}`. Beat запускает очистку просроченных кодов регистрации каждый день в 00:00
+по часовому поясу проекта (`Asia/Bishkek`). Redis уже удаляет коды по TTL 300 секунд, а задача Beat служит
+дополнительной проверкой ключей на границе срока действия.
 
 Локальная регистрация создает неактивную учетную запись и отправляет одноразовый код на email. Подтвердите адрес
 запросом `POST /api/register/confirm/` с `email` и `code`; код хранится только в Redis и истекает через 5 минут.
@@ -56,6 +70,7 @@ python manage.py runserver
 - `POST /api/token/` — получение стандартной пары Simple JWT.
 - `POST /api/token/refresh/` — получение нового access JWT.
 - `GET /api/me/` — данные вошедшего пользователя (нужен `Authorization: Bearer <access>`).
+- `POST /api/notifications/` — асинхронно сохранить уведомление для текущего пользователя (нужен JWT).
 - `GET /api/schema/` — OpenAPI-схема.
 - `GET /api/docs/` — Swagger UI.
 - `POST /api/products/` — создание продукта с access JWT; дата рождения в токене должна
