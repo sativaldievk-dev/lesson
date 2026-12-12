@@ -2,7 +2,28 @@
 
 Учебный Django REST API с кастомным пользователем, входом по email, JWT и Swagger UI.
 
-## Установка и запуск
+## Запуск через Docker Compose
+
+Создайте локальный файл настроек и задайте свой `SECRET_KEY` (и, если нужны Google OAuth, OAuth credentials):
+
+```bash
+cp .env.example .env
+python -c 'from pathlib import Path; from secrets import token_urlsafe; p=Path(".env"); lines=p.read_text().splitlines(); p.write_text("\n".join("SECRET_KEY="+token_urlsafe(48) if line.startswith("SECRET_KEY=") else line for line in lines)+"\n")'
+```
+
+Соберите образы и запустите Django, PostgreSQL, Redis, Celery Worker, Celery Beat и Mailpit:
+
+```bash
+docker compose up --build -d
+docker compose ps
+docker compose logs -f web celery_worker celery_beat
+```
+
+API доступно по адресу `http://localhost:8000`, интерфейс Mailpit — `http://localhost:8025`. Django выполняет
+миграции при запуске и использует Docker-имена сервисов `db`, `redis` и `mailpit`. Остановить контейнеры можно
+командой `docker compose down`; данные PostgreSQL и Redis сохраняются в именованных volumes.
+
+## Локальная установка без Docker
 
 ```bash
 python3 -m venv .venv
@@ -10,7 +31,20 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 cp .env.example .env
 python -c 'from pathlib import Path; from secrets import token_urlsafe; p=Path(".env"); lines=p.read_text().splitlines(); p.write_text("\n".join("SECRET_KEY="+token_urlsafe(48) if line.startswith("SECRET_KEY=") else line for line in lines)+"\n")'
-python manage.py migrate
+```
+
+`.env.example` содержит адреса сервисов для Docker Compose. Для запуска Django прямо на компьютере замените в
+`.env` значения на локальные:
+
+```dotenv
+DATABASE_ENGINE=django.db.backends.sqlite3
+DATABASE_NAME=db.sqlite3
+REDIS_URL=redis://127.0.0.1:6379/0
+CELERY_BROKER_URL=redis://127.0.0.1:6379/0
+CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/0
+EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
+EMAIL_HOST=localhost
+EMAIL_PORT=25
 ```
 
 Для локального запуска сначала запустите Redis. На macOS можно установить и включить его через Homebrew:
@@ -20,14 +54,20 @@ brew install redis
 brew services start redis
 ```
 
-Либо используйте Docker:
+Для локального запуска Redis отдельно можно использовать Docker:
 
 ```bash
 docker run --name lesson-redis -p 6379:6379 -d redis:7-alpine
 ```
 
-По умолчанию приложение подключается к `redis://127.0.0.1:6379/0` (`REDIS_URL`). При локальной регистрации код
-показывается в консоли Django через console email backend. Для отправки настоящих писем задайте `EMAIL_BACKEND`,
+После запуска Redis примените миграции:
+
+```bash
+python manage.py migrate
+```
+
+В Docker Compose приложение использует Redis-сервис `redis` и отправляет письма в Mailpit. При локальной регистрации
+код показывается в консоли Django через console email backend. Для отправки настоящих писем задайте `EMAIL_BACKEND`,
 `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USE_TLS` или `EMAIL_USE_SSL`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` и
 `DEFAULT_FROM_EMAIL` в `.env`. Пароль SMTP храните только в `.env`; этот файл уже исключен из Git.
 
